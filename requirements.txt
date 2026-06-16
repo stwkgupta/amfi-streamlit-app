@@ -1,0 +1,7 @@
+streamlit
+pandas
+pyarrow
+fastparquet
+plotly
+requests
+PyGithub
