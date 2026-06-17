@@ -11,11 +11,15 @@
 #  Data contract (must match what colab_data_pipeline.ipynb publishes):
 #    data/category_month.parquet  -> DAILY rows, current FY
 #        columns: Date, Fund_Category, ABSL_NS, Industry_NS
-#    data/amc_month.parquet       -> DAILY rows, current FY
-#        columns: Date, AMC, Net_Sales, Return_1Y, Return_3Y, Return_5Y
-#        (AMFI's real API has no 2-year return field — 1Y/3Y/5Y/10Y only)
-#    data/trend_month.parquet     -> MONTHLY rows, full history
-#        columns: Month, Month_Label, ABSL_NS, Industry_NS
+#    data/amc_month.parquet       -> DAILY rows, current FY, PER FUND CATEGORY
+#        columns: Date, AMC, Fund_Category, Net_Sales, AUM_Weight,
+#                 Return_1Y, Return_3Y, Return_5Y
+#        (AMFI's real API has no 2-year return field — 1Y/3Y/5Y/10Y only.
+#         AUM_Weight = that AMC's total AUM within that category that day;
+#         used to recombine per-category returns into a multi-category
+#         weighted average when the user selects more than one category.)
+#    data/trend_month.parquet     -> MONTHLY rows, full history, PER FUND CATEGORY
+#        columns: Month, Month_Label, Fund_Category, ABSL_NS, Industry_NS
 #    metadata.json                -> {last_updated, source, records}
 #
 #  NOTE ON GRANULARITY: the two "*_month" files actually carry DAILY rows for
@@ -256,26 +260,18 @@ with st.sidebar:
 
     st.markdown("---")
     fund_categories_sel = st.multiselect(
-        "Fund Category (Table 1 only)",
+        "Fund Category",
         FOCUSED_CATEGORIES, default=FOCUSED_CATEGORIES,
-        help="Filters which category rows appear in Table 1. Tables 2 and 3 "
-             "are published as AMC-level / ABSL-level totals already summed "
-             "across all 8 focused categories, so this selector cannot "
-             "narrow them — see the note below the filters.")
+        help="Filters which categories feed all three tables. Net Sales are "
+             "summed across selected categories; AMC-level returns (Table 2) "
+             "are recombined as an AUM-weighted average across the selected "
+             "categories.")
 
     focused_only = st.toggle("Focused Funds only", value=True,
                              help="The published dataset already contains only "
                                   "the 8 ABSL-focused categories, so toggling "
                                   "this off does not widen the universe — it is "
                                   "kept for parity with the brief.")
-
-    if set(fund_categories_sel) != set(FOCUSED_CATEGORIES):
-        st.caption("ℹ️ Category filter applies to **Table 1 only**. Tables 2 "
-                   "and 3 still reflect *all 8* focused categories combined — "
-                   "the published data doesn't carry per-category breakdown "
-                   "for AMC-level or ABSL-trend rows. Ask the pipeline owner "
-                   "to publish `Fund_Category` in `amc_month.parquet` / "
-                   "`trend_month.parquet` if full filtering is needed there.")
 
 latest_date = df_category["Date"].max()
 win_start, win_end = period_window(latest_date, period,
@@ -291,7 +287,8 @@ cat_win = df_category[(df_category["Date"] >= win_start) &
                       (df_category["Date"] <= win_end) &
                       (df_category["Fund_Category"].isin(fund_categories_sel))]
 amc_win = df_amc[(df_amc["Date"] >= win_start) &
-                 (df_amc["Date"] <= win_end)]
+                 (df_amc["Date"] <= win_end) &
+                 (df_amc["Fund_Category"].isin(fund_categories_sel))]
 
 if period == "Specific Month":
     period_label = sel_month.strftime("%b'%y")
@@ -359,13 +356,28 @@ st.markdown("<div class='absl-section'>2 — Top 20 AMCs by Net Sales (with retu
             "</div>", unsafe_allow_html=True)
 
 amc_ns = amc_win.groupby("AMC", as_index=False).agg(Net_Sales=("Net_Sales", "sum"))
-# Returns are an AMC-level snapshot (constant per AMC in the published file);
-# take the first non-null value per AMC.
-ret = (df_amc.sort_values("Date")
-             .groupby("AMC", as_index=False)
-             .agg(Return_1Y=("Return_1Y", "last"),
-                  Return_3Y=("Return_3Y", "last"),
-                  Return_5Y=("Return_5Y", "last")))
+
+# Returns are point-in-time snapshots, not flows, so we take the LATEST
+# available per-(AMC, Fund_Category) value within the selected categories,
+# then recombine across those categories using AUM_Weight (a weighted-mean-
+# of-weighted-means) — a plain average would be wrong since e.g. a large
+# Large Cap book and a tiny Arbitrage book shouldn't count equally.
+latest_amc_cat = (df_amc[df_amc["Fund_Category"].isin(fund_categories_sel)]
+                  .sort_values("Date")
+                  .groupby(["AMC", "Fund_Category"], as_index=False)
+                  .last())
+
+def _combine_returns(sub):
+    out = {}
+    for col in ["Return_1Y", "Return_3Y", "Return_5Y"]:
+        w, v = sub["AUM_Weight"], sub[col]
+        mask = v.notna() & w.notna() & (w > 0)
+        out[col] = (v[mask] * w[mask]).sum() / w[mask].sum() if mask.sum() else float("nan")
+    return pd.Series(out)
+
+ret = (latest_amc_cat.groupby("AMC")
+                      .apply(_combine_returns)
+                      .reset_index())
 amc_ns = amc_ns.merge(ret, on="AMC", how="left")
 
 # Rank by ABSOLUTE net sales, descending.
@@ -412,7 +424,11 @@ st.caption("Returns are AMC-level **asset-weighted** averages of scheme 1Y/3Y/5Y
 st.markdown("<div class='absl-section'>3 — ABSL Net Sales Trend (monthly)</div>",
             unsafe_allow_html=True)
 
-tr = df_trend[df_trend["Month"] >= TREND_START_MONTH].copy()
+tr_cat = df_trend[(df_trend["Month"] >= TREND_START_MONTH) &
+                  (df_trend["Fund_Category"].isin(fund_categories_sel))]
+# ABSL_NS / Industry_NS are flow values -> safe to sum across selected categories.
+tr = (tr_cat.groupby(["Month", "Month_Label"], as_index=False)
+            .agg(ABSL_NS=("ABSL_NS", "sum"), Industry_NS=("Industry_NS", "sum")))
 tr = tr.sort_values("Month")                       # chronological (for the chart)
 tr["NS_Market_Share_%"] = tr.apply(
     lambda r: (r["ABSL_NS"] / r["Industry_NS"] * 100)
