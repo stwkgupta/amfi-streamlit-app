@@ -12,7 +12,8 @@
 #    data/category_month.parquet  -> DAILY rows, current FY
 #        columns: Date, Fund_Category, ABSL_NS, Industry_NS
 #    data/amc_month.parquet       -> DAILY rows, current FY
-#        columns: Date, AMC, Net_Sales, Return_1Y, Return_2Y, Return_3Y
+#        columns: Date, AMC, Net_Sales, Return_1Y, Return_3Y, Return_5Y
+#        (AMFI's real API has no 2-year return field — 1Y/3Y/5Y/10Y only)
 #    data/trend_month.parquet     -> MONTHLY rows, full history
 #        columns: Month, Month_Label, ABSL_NS, Industry_NS
 #    metadata.json                -> {last_updated, source, records}
@@ -295,8 +296,8 @@ amc_ns = amc_win.groupby("AMC", as_index=False).agg(Net_Sales=("Net_Sales", "sum
 ret = (df_amc.sort_values("Date")
              .groupby("AMC", as_index=False)
              .agg(Return_1Y=("Return_1Y", "last"),
-                  Return_2Y=("Return_2Y", "last"),
-                  Return_3Y=("Return_3Y", "last")))
+                  Return_3Y=("Return_3Y", "last"),
+                  Return_5Y=("Return_5Y", "last")))
 amc_ns = amc_ns.merge(ret, on="AMC", how="left")
 
 # Rank by ABSOLUTE net sales, descending.
@@ -310,16 +311,16 @@ absl_rows = amc_ns[amc_ns["AMC"].map(is_absl)]
 if not absl_rows.empty and absl_rows.iloc[0]["Rank"] > 20:
     top20 = pd.concat([top20, absl_rows.head(1)], ignore_index=True)
 
-t2 = top20[["Rank", "AMC", "Net_Sales", "Return_1Y", "Return_2Y", "Return_3Y"]]
+t2 = top20[["Rank", "AMC", "Net_Sales", "Return_1Y", "Return_3Y", "Return_5Y"]]
 
 col_c, col_d = st.columns([1, 1])
 with col_c:
     disp2 = t2.copy()
     disp2["Net_Sales"] = disp2["Net_Sales"].map(fmt_cr)
-    for c in ["Return_1Y", "Return_2Y", "Return_3Y"]:
+    for c in ["Return_1Y", "Return_3Y", "Return_5Y"]:
         disp2[c] = disp2[c].map(fmt_pct)
     disp2.columns = ["Rank", "AMC Name", "Net_Sales",
-                     "Return_1Y", "Return_2Y", "Return_3Y"]
+                     "Return_1Y", "Return_3Y", "Return_5Y"]
     hl_mask = list(t2["AMC"].map(is_absl))
     st.markdown(branded_table(disp2, highlight_mask=hl_mask),
                 unsafe_allow_html=True)
@@ -334,7 +335,7 @@ with col_d:
                        margin=dict(t=20, b=40, l=10, r=10),
                        xaxis_title="Net Sales (₹ Cr)")
     st.plotly_chart(fig2, use_container_width=True)
-st.caption("Returns are AMC-level **asset-weighted** averages of scheme 1Y/2Y/3Y "
+st.caption("Returns are AMC-level **asset-weighted** averages of scheme 1Y/3Y/5Y "
            "returns across the focused categories. ABSL row highlighted.")
 
 # =============================================================================
