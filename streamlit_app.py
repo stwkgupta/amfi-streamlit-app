@@ -149,23 +149,35 @@ def fmt_pct(x) -> str:
     return f"{x:,.1f}%"
 
 
-def period_window(latest: pd.Timestamp, period: str):
+def period_window(latest: pd.Timestamp, period: str,
+                  sel_month: pd.Period = None, sel_year: int = None,
+                  custom_range=None):
     """Return (start_date, end_date) for the chosen period filter.
-    end is always the latest available date."""
+    end is always the latest available date, EXCEPT for Specific Month /
+    Specific Year / Custom Range, where end is the natural end of that
+    window capped at the latest available date."""
     latest = pd.Timestamp(latest).normalize()
     if period in ("FTD", "MTD"):
         # NOTE: FTD as specified ('first day of current month -> latest') is
         # IDENTICAL to MTD. Flagged to the user — kept literal for now.
-        start = latest.replace(day=1)
+        start, end = latest.replace(day=1), latest
     elif period == "WTD":
-        start = latest - pd.Timedelta(days=latest.weekday())   # Monday this week
+        start, end = latest - pd.Timedelta(days=latest.weekday()), latest   # Monday this week
     elif period == "YTD":
         # Indian financial year starts 1 April.
         fy_year = latest.year if latest.month >= 4 else latest.year - 1
-        start = pd.Timestamp(fy_year, 4, 1)
+        start, end = pd.Timestamp(fy_year, 4, 1), latest
+    elif period == "Specific Month":
+        start = sel_month.start_time
+        end = min(sel_month.end_time.normalize(), latest)
+    elif period == "Specific Year":
+        start = pd.Timestamp(sel_year, 1, 1)
+        end = min(pd.Timestamp(sel_year, 12, 31), latest)
+    elif period == "Custom Range":
+        start, end = pd.Timestamp(custom_range[0]), min(pd.Timestamp(custom_range[1]), latest)
     else:
-        start = latest.replace(day=1)
-    return start, latest
+        start, end = latest.replace(day=1), latest
+    return start, end
 
 
 def branded_table(df: pd.DataFrame, highlight_mask=None) -> str:
@@ -213,17 +225,62 @@ st.markdown(f"""
 # -----------------------------------------------------------------------------
 with st.sidebar:
     st.markdown("### Filters")
-    period = st.radio("Period", ["FTD", "WTD", "MTD", "YTD"], index=2,
-                      help="FTD & MTD are currently identical by definition "
-                           "(first day of month → latest). Flagged for review.")
+    period = st.radio(
+        "Period",
+        ["FTD", "WTD", "MTD", "YTD", "Specific Month", "Specific Year", "Custom Range"],
+        index=2,
+        help="FTD & MTD are currently identical by definition "
+             "(first day of month → latest). Flagged for review."
+    )
+
+    # ---- Specific Month / Specific Year / Custom Range pickers ----
+    sel_month, sel_year, custom_range = None, None, None
+    if period == "Specific Month":
+        months_avail = sorted(df_category["Date"].dt.to_period("M").unique(),
+                              reverse=True)
+        sel_month = st.selectbox(
+            "Month", months_avail,
+            format_func=lambda p: p.strftime("%b'%y"))
+    elif period == "Specific Year":
+        years_avail = sorted(df_category["Date"].dt.year.unique(), reverse=True)
+        sel_year = st.selectbox("Year", years_avail)
+    elif period == "Custom Range":
+        latest_for_default = df_category["Date"].max()
+        custom_range = st.date_input(
+            "Date range",
+            value=(latest_for_default - pd.Timedelta(days=30), latest_for_default),
+            max_value=latest_for_default.date())
+        if not isinstance(custom_range, (tuple, list)) or len(custom_range) != 2:
+            st.warning("Pick both a start and end date to apply this filter.")
+            custom_range = (latest_for_default - pd.Timedelta(days=30), latest_for_default)
+
+    st.markdown("---")
+    fund_categories_sel = st.multiselect(
+        "Fund Category (Table 1 only)",
+        FOCUSED_CATEGORIES, default=FOCUSED_CATEGORIES,
+        help="Filters which category rows appear in Table 1. Tables 2 and 3 "
+             "are published as AMC-level / ABSL-level totals already summed "
+             "across all 8 focused categories, so this selector cannot "
+             "narrow them — see the note below the filters.")
+
     focused_only = st.toggle("Focused Funds only", value=True,
                              help="The published dataset already contains only "
                                   "the 8 ABSL-focused categories, so toggling "
                                   "this off does not widen the universe — it is "
                                   "kept for parity with the brief.")
 
+    if set(fund_categories_sel) != set(FOCUSED_CATEGORIES):
+        st.caption("ℹ️ Category filter applies to **Table 1 only**. Tables 2 "
+                   "and 3 still reflect *all 8* focused categories combined — "
+                   "the published data doesn't carry per-category breakdown "
+                   "for AMC-level or ABSL-trend rows. Ask the pipeline owner "
+                   "to publish `Fund_Category` in `amc_month.parquet` / "
+                   "`trend_month.parquet` if full filtering is needed there.")
+
 latest_date = df_category["Date"].max()
-win_start, win_end = period_window(latest_date, period)
+win_start, win_end = period_window(latest_date, period,
+                                   sel_month=sel_month, sel_year=sel_year,
+                                   custom_range=custom_range)
 
 if not focused_only:
     st.info("ℹ️ The published aggregates only cover the 8 focused categories "
@@ -231,12 +288,23 @@ if not focused_only:
             "so 'Focused Funds only = off' shows the same universe.")
 
 cat_win = df_category[(df_category["Date"] >= win_start) &
-                      (df_category["Date"] <= win_end)]
+                      (df_category["Date"] <= win_end) &
+                      (df_category["Fund_Category"].isin(fund_categories_sel))]
 amc_win = df_amc[(df_amc["Date"] >= win_start) &
                  (df_amc["Date"] <= win_end)]
 
-st.caption(f"Showing **{period}**: {win_start.date()} → {win_end.date()}  "
-           f"(latest available date)")
+if period == "Specific Month":
+    period_label = sel_month.strftime("%b'%y")
+elif period == "Specific Year":
+    period_label = str(sel_year)
+elif period == "Custom Range":
+    period_label = "Custom Range"
+else:
+    period_label = period
+
+st.caption(f"Showing **{period_label}**: {win_start.date()} → {win_end.date()}  "
+           f"(latest available date)" if period not in ("Specific Month", "Specific Year")
+           else f"Showing **{period_label}**: {win_start.date()} → {win_end.date()}")
 
 # =============================================================================
 #  TABLE 1 + CHART 1 — Focused Funds Sales vs Industry
